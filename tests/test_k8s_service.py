@@ -7,13 +7,17 @@ were; the Kubernetes client and kubectl themselves are not under test.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import io
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
 
 import pytest
+import urllib3
 import yaml
+from kubernetes import client as k8s_client
 from kubernetes.client.exceptions import ApiException
+from kubernetes.client.rest import RESTResponse
 
 from docker2k8s_mcp.errors import DeploymentFailed, InvalidManifest
 from docker2k8s_mcp.generators import kubernetes as generator
@@ -42,12 +46,24 @@ class FakeCluster:
         pods: list[Any] | None = None,
         services: list[Any] | None = None,
         slices: list[Any] | None = None,
+        health_status: int = 200,
+        health_reason: str = "OK",
+        health_body: bytes = b'{"status": "healthy"}',
     ) -> None:
         self.namespaces = set(namespaces)
         self.secrets = set(secrets)
         self.workloads = workloads or {}
         self.health_calls: list[dict[str, Any]] = []
+        self.health_status = health_status
+        self.health_reason = health_reason
+        self.health_body = health_body
         self.log_calls: list[dict[str, Any]] = []
+        cfg = k8s_client.Configuration()
+        cfg.host = "https://cluster.local"
+        cfg.api_key = {"BearerToken": "test-token"}
+        cfg.api_key_prefix = {"BearerToken": "Bearer"}
+        api_client = k8s_client.ApiClient(cfg)
+        api_client.rest_client.request = self._rest_request  # type: ignore[method-assign]
         self.clients = k8s_service._Clients(
             core=NS(
                 read_namespace=lambda name: NS() if name in self.namespaces else _missing(),
@@ -65,16 +81,37 @@ class FakeCluster:
                 list_namespaced_stateful_set=_items([]),
             ),
             discovery=NS(list_namespaced_endpoint_slice=_items(slices or [])),
-            api_client=NS(call_api=self._call_api),
+            api_client=api_client,
         )
 
     def _workload(self, kind: str, name: str) -> Any:
         found = self.workloads.get(f"{kind}/{name}")
         return found if found is not None else _missing()
 
-    def _call_api(self, path: str, method: str, **kwargs: Any) -> Any:
-        self.health_calls.append({"path": path, **kwargs})
-        return NS(read=lambda amount: b'{"status": "healthy"}'[:amount], release_conn=lambda: None)
+    def _rest_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, Any] | None = None,
+        body: Any = None,
+        post_params: Any = None,
+        _request_timeout: Any = None,
+    ) -> RESTResponse:
+        self.health_calls.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": headers or {},
+                "_request_timeout": _request_timeout,
+            }
+        )
+        raw = urllib3.HTTPResponse(
+            body=io.BytesIO(self.health_body),
+            preload_content=False,
+            status=self.health_status,
+            reason=self.health_reason,
+        )
+        return RESTResponse(raw)
 
 
 @pytest.fixture
@@ -334,17 +371,39 @@ async def test_health_check_probes_http_services_and_reads_little(monkeypatch: p
         pods=[pod("api-5d9f-abc", LABELS)],
         services=[service("api"), service("db", port_name="postgres", headless=True)],
         slices=[READY_SLICE],
+        health_body=b"x" * 500,
     ))
 
     result = await k8s_service.verify_deployment("default", ["api", "db"], health_path="health")
 
     # The database is not sent an HTTP request.
-    assert [c["path"] for c in cluster.health_calls] == [
-        "/api/v1/namespaces/default/services/api:8000/proxy/health"
+    assert [c["url"] for c in cluster.health_calls] == [
+        "https://cluster.local/api/v1/namespaces/default/services/api:8000/proxy/health"
     ]
     call = cluster.health_calls[0]
-    assert call["_preload_content"] is False and call["_request_timeout"]
-    assert next(c for c in result.checks if c.name.startswith("health")).passed
+    assert call["method"] == "GET" and call["_request_timeout"]
+    assert call["headers"].get("authorization") == "Bearer test-token"
+    check = next(c for c in result.checks if c.name.startswith("health"))
+    assert check.passed
+    assert check.detail.endswith(f": {'x' * k8s_service._HEALTH_BODY_BYTES}")
+
+
+async def test_health_check_fails_on_non_2xx_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeCluster(
+        workloads={"Deployment/api": deployment()},
+        pods=[pod("api-5d9f-abc", LABELS)],
+        services=[service("api")],
+        slices=[READY_SLICE],
+        health_status=503,
+        health_reason="Service Unavailable",
+    ))
+
+    result = await k8s_service.verify_deployment("default", ["api"], health_path="/health")
+
+    assert not result.healthy
+    check = next(c for c in result.checks if c.name.startswith("health"))
+    assert not check.passed
+    assert "HTTP 503 Service Unavailable" in check.detail
 
 
 @pytest.mark.parametrize("path", ["/../../../api/v1/secrets", "/%2e%2e/secrets", "/a b", "/x#y"])

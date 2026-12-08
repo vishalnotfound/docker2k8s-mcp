@@ -1066,18 +1066,34 @@ async def _check_health_endpoint(
     name = f"health {service}{path}"
 
     def fetch() -> bytes:
-        response = clients.api_client.call_api(
-            f"/api/v1/namespaces/{namespace}/services/{service}:{port}/proxy{path}",
-            "GET",
+        # kubernetes>=30 replaced the legacy call_api kwargs with param_serialize
+        # + call_api(method, url, ...), returning a RESTResponse around an
+        # un-preloaded urllib3 response without raising on HTTP error statuses.
+        method, url, header_params, body, post_params = clients.api_client.param_serialize(
+            method="GET",
+            resource_path=f"/api/v1/namespaces/{namespace}/services/{service}:{port}/proxy{path}",
             auth_settings=["BearerToken"],
-            _return_http_data_only=True,
-            _preload_content=False,
+        )
+        response = clients.api_client.call_api(
+            method,
+            url,
+            header_params=header_params,
+            body=body,
+            post_params=post_params,
             _request_timeout=_HEALTH_TIMEOUT_SECONDS,
         )
+        raw = getattr(response, "response", response)
         try:
-            return response.read(_HEALTH_BODY_BYTES)
+            if not 200 <= response.status <= 299:
+                from kubernetes.client.exceptions import ApiException  # noqa: PLC0415
+
+                raise ApiException(status=response.status, reason=response.reason)
+            return raw.read(_HEALTH_BODY_BYTES)
         finally:
-            response.release_conn()
+            if hasattr(raw, "close"):
+                raw.close()
+            if hasattr(raw, "release_conn"):
+                raw.release_conn()
 
     try:
         body = await asyncio.to_thread(fetch)
